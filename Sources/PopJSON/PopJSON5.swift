@@ -6,6 +6,8 @@ import Glibc
 import Musl
 #elseif canImport(Android)
 import Android
+#elseif canImport(ucrt)
+import ucrt
 #endif
 
 /// Isolated single-pass JSON5 1.0.0 scanner that validates UTF-8 and builds a

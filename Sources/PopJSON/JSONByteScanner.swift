@@ -6,6 +6,8 @@ import Glibc
 import Musl
 #elseif canImport(Android)
 import Android
+#elseif canImport(ucrt)
+import ucrt
 #endif
 
 /// Shared low-level UTF-8, SWAR ASCII, RFC 8259 escape/number validation, and
