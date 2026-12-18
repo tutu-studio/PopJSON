@@ -509,7 +509,7 @@ internal enum PopJSONISO8601 {
     /// Parses an ISO-8601 / RFC 3339 timestamp directly from UTF-8 bytes without
     /// allocating an intermediate `String` or invoking `ISO8601FormatStyle`.
     /// Supports `YYYY-MM-DDTHH:MM:SS`, optional fractional seconds `.d+`, and
-    /// timezone `Z`, `[+-]HH:MM`, `[+-]HHMM`, or `[+-]HH`.
+    /// timezone `Z`, `[+-]HH`, `[+-]HH:MM`, `[+-]HHMM`, `[+-]HH:MM:SS`, or `[+-]HHMMSS`.
     static func parseUTF8(_ bytes: UnsafePointer<UInt8>, count: Int) -> FastParseResult {
         guard count >= 20 else { return .invalid }
         guard bytes[4] == 0x2D, bytes[7] == 0x2D, bytes[10] == 0x54,
@@ -570,6 +570,7 @@ internal enum PopJSONISO8601 {
             let rem = count &- pos
             let tzH: Int
             let tzM: Int
+            var tzS = 0
             if rem == 5 && bytes[pos &+ 2] == 0x3A { // HH:MM
                 guard let h = twoDigits(bytes[pos], bytes[pos &+ 1]),
                       let m = twoDigits(bytes[pos &+ 3], bytes[pos &+ 4]) else {
@@ -587,11 +588,23 @@ internal enum PopJSONISO8601 {
                     return .invalid
                 }
                 tzH = h; tzM = 0
+            } else if rem == 6 || rem == 8 { // HHMMSS or HH:MM:SS
+                let minuteStart = pos &+ (rem == 6 ? 2 : 3)
+                guard rem == 6 || (bytes[pos &+ 2] == 0x3A && bytes[pos &+ 5] == 0x3A),
+                      let h = twoDigits(bytes[pos], bytes[pos &+ 1]),
+                      let m = twoDigits(bytes[minuteStart], bytes[minuteStart &+ 1]),
+                      let s = twoDigits(bytes[count &- 2], bytes[count &- 1]) else {
+                    return .invalid
+                }
+                tzH = h; tzM = m; tzS = s
             } else {
                 return .invalid
             }
-            guard tzH <= 23 && tzM <= 59 else { return .invalid }
-            offsetSeconds = sign &* (Int64(tzH) &* 3_600 &+ Int64(tzM) &* 60)
+            // Apply Foundation's ±18-hour limit consistently across all offset forms.
+            guard tzM <= 59, tzS <= 59, tzH < 18 || (tzH == 18 && tzM == 0 && tzS == 0) else {
+                return .invalid
+            }
+            offsetSeconds = sign &* (Int64(tzH) &* 3_600 &+ Int64(tzM) &* 60 &+ Int64(tzS))
         } else {
             return .invalid
         }

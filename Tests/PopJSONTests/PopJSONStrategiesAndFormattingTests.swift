@@ -638,6 +638,39 @@ import Testing
         }
     }
 
+    @Test func iso8601SecondResolutionOffsets() throws {
+        struct Event: Decodable { let timestamp: Date }
+        var pop = PopJSONDecoder()
+        pop.dateDecodingStrategy = .iso8601
+        let foundation = JSONDecoder()
+        foundation.dateDecodingStrategy = .iso8601
+
+        // Historical time zones can have offsets that are not whole minutes.
+        for stamp in [
+            "1900-01-01T08:05:43+080543", "1900-01-01T08:05:43+08:05:43",
+            "1899-12-31T23:59:59-000001", "1899-12-31T18:29:30-05:30:30",
+            "1900-01-01T18:00:00+180000", "1899-12-31T06:00:00-18:00:00",
+            "1900-01-01T08:00:30.125+08:00:30",
+        ] {
+            let data = try JSONEncoder().encode(["timestamp": stamp])
+            let expected = try foundation.decode(Event.self, from: data).timestamp
+            #expect(try pop.decode(Event.self, from: data).timestamp == expected)
+            #expect(try PopJSONDocument(data: data).decode(Event.self, using: pop).timestamp == expected)
+        }
+
+        let escaped = Data(#""1900-01-01T08:05:43+08:05\u003a43""#.utf8)
+        #expect(try pop.decode(Date.self, from: escaped) == Date(timeIntervalSince1970: -2_208_988_800))
+
+        for suffix in ["+18", "-1800", "+18:00", "-180000", "+18:00:00"] {
+            let data = try JSONEncoder().encode("2026-01-01T00:00:00" + suffix)
+            #expect(try pop.decode(Date.self, from: data) == foundation.decode(Date.self, from: data))
+        }
+        for suffix in ["+19", "-1801", "+18:01", "-23:59", "+19:00:00", "+08:00:60", "+086000", "-18:00:01", "+180001", "+08:00:0", "+08:xx:30", "+080030x"] {
+            let data = try JSONEncoder().encode("2026-01-01T00:00:00" + suffix)
+            #expect(throws: DecodingError.self) { _ = try pop.decode(Date.self, from: data) }
+        }
+    }
+
     @Test func pureSwiftBase64FastPathMatchesFoundationAcrossAllBytePatterns() throws {
         let popEnc = PopJSONEncoder()
         var popEncSlash = PopJSONEncoder(); popEncSlash.outputFormatting = [.escapeSlashes]
