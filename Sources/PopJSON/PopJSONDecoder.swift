@@ -104,6 +104,9 @@ public struct PopJSONDecoder: Sendable {
     /// unquoted ES5 identifier keys, hex integers, leading/trailing decimal points,
     /// explicit `+`, and `Infinity`/`NaN`). Defaults to `false` (strict RFC 8259).
     public var allowsJSON5: Bool = false
+    /// Require an object root, allowing the outer braces to be omitted.
+    /// Applies only when parsing input data. Defaults to false.
+    public var assumesTopLevelDictionary: Bool = false
     public var maxDepth: Int = DirectJSONParser.defaultMaxDepth
 
     /// The strategy to use in decoding dates. Defaults to `.deferredToDate`.
@@ -255,6 +258,9 @@ public struct PopJSONDecoder: Sendable {
     public init() {}
 
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        if assumesTopLevelDictionary {
+            return try decodeDictionaryRoot(type, from: data)
+        }
         if allowsJSON5 {
             return try decodeJSON5(type, from: data)
         }
@@ -288,6 +294,31 @@ public struct PopJSONDecoder: Sendable {
     }
 
     @inline(never)
+    private func decodeDictionaryRoot<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        // An empty fragment represents an empty object, even for an empty Data buffer.
+        let input = data.isEmpty ? Data("{}".utf8) : data
+        if allowsJSON5 {
+            return try decodeJSON5(type, from: input)
+        }
+        guard input.count < Int(Int32.max) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: [], debugDescription: "JSON payload exceeds maximum supported size (2 GiB)")
+            )
+        }
+        return try input.withUnsafeBytes { raw in
+            let bytes = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let built = try TapeBuilder.buildOwned(
+                bytes: bytes, count: raw.count, maxDepth: maxDepth, assumesTopLevelDictionary: true
+            )
+            defer { free(built.entries) }
+            return try decode(
+                type, fromPrebuiltTape: bytes, byteCount: raw.count,
+                entries: built.entries, entryCount: built.entryCount, rootIndex: 0
+            )
+        }
+    }
+
+    @inline(never)
     private func decodeJSON5<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         let built = try data.withUnsafeBytes { raw in
             guard !raw.isEmpty, let rawBase = raw.baseAddress else {
@@ -296,7 +327,8 @@ public struct PopJSONDecoder: Sendable {
             return try JSON5TapeBuilder.buildOwned(
                 bytes: rawBase.assumingMemoryBound(to: UInt8.self),
                 count: raw.count,
-                maxDepth: maxDepth
+                maxDepth: maxDepth,
+                assumesTopLevelDictionary: assumesTopLevelDictionary
             )
         }
         defer {

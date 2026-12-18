@@ -72,6 +72,10 @@ struct PopJSONFoundationEssentialsTests {
         let json5Doc = try PopJSONDocument(utf8: json5, allowsJSON5: true)
         #expect(json5Doc["amount"]?.decimalValue == expected.amount)
 
+        decoder.assumesTopLevelDictionary = true
+        let fragment = Data("id: 42 // end".utf8)
+        #expect(try decoder.decode([String: Int].self, from: fragment) == ["id": 42])
+
         // DirectJSONWriter, DirectJSONParser, and JSONValueEncoder/JSONValueDecoder
         let writer = DirectJSONWriter()
         writer.writeRawASCII("{\"ok\":")

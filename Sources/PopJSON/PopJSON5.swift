@@ -45,7 +45,8 @@ internal struct JSON5TapeBuilder {
     static func buildOwned(
         bytes: UnsafePointer<UInt8>,
         count: Int,
-        maxDepth: Int
+        maxDepth: Int,
+        assumesTopLevelDictionary: Bool = false
     ) throws -> (
         bytes: UnsafeMutablePointer<UInt8>,
         byteCount: Int,
@@ -76,10 +77,12 @@ internal struct JSON5TapeBuilder {
         )
         do {
             try builder.skipWhitespaceAndComments()
-            guard builder.cursor < builder.count else {
-                throw DirectJSONError.emptyInput
+            if assumesTopLevelDictionary && (builder.cursor == count || bytes[builder.cursor] != 0x7B) {
+                try builder.scanImplicitObject()
+            } else {
+                guard builder.cursor < count else { throw DirectJSONError.emptyInput }
+                try builder.scanValue(depth: 0)
             }
-            try builder.scanValue(depth: 0)
             try builder.skipWhitespaceAndComments()
             guard builder.cursor == builder.count else {
                 throw DirectJSONError.trailingGarbage(offset: builder.cursor)
@@ -361,6 +364,54 @@ internal struct JSON5TapeBuilder {
         }
     }
 
+    // Only an unbraced root may end at EOF instead of a closing brace.
+    @inline(never)
+    private mutating func scanImplicitObject() throws {
+        guard maxDepth >= 1 else { throw DirectJSONError.depthLimitExceeded }
+        let headerIdx = entryCount
+        append(TapeEntry(tag: .object, flags: 0, aux: 0, a: 0, b: 0))
+        var members: Int32 = 0
+        var bloom: UInt16 = 0
+        while cursor < count {
+            try scanObjectMember(depth: 1, bloom: &bloom)
+            members &+= 1
+            try skipWhitespaceAndComments()
+            if cursor == count { break }
+            guard bytes[cursor] == 0x2C else { throw DirectJSONError.unexpectedByte(offset: cursor) }
+            cursor &+= 1
+            try skipWhitespaceAndComments()
+        }
+        entries[headerIdx].aux = bloom
+        entries[headerIdx].a = members
+        entries[headerIdx].b = Int32(entryCount)
+    }
+
+    @inline(__always)
+    private mutating func scanObjectMember(depth: Int, bloom: inout UInt16) throws {
+        guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
+        let keyIdx = entryCount
+        let b = bytes[cursor]
+        if b == 0x22 || b == 0x27 {
+            try scanQuotedString()
+        } else {
+            try scanIdentifierKey()
+        }
+        let keyEntry = entries[keyIdx]
+        if keyEntry.flags == 0 {
+            let first = UInt8(truncatingIfNeeded: keyEntry.aux)
+            let last = UInt8(truncatingIfNeeded: keyEntry.aux >> 8)
+            bloom |= keyBloomBit(length: Int(keyEntry.b), first: first, last: last)
+        } else {
+            bloom = 0xFFFF
+        }
+        try skipWhitespaceAndComments()
+        guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
+        guard bytes[cursor] == 0x3A else { throw DirectJSONError.unexpectedByte(offset: cursor) }
+        cursor &+= 1
+        try skipWhitespaceAndComments()
+        try scanValue(depth: depth)
+    }
+
     private mutating func scanObject(depth: Int) throws {
         let nextDepth = depth &+ 1
         guard nextDepth <= maxDepth else {
@@ -379,28 +430,7 @@ internal struct JSON5TapeBuilder {
         var members: Int32 = 0
         var bloom: UInt16 = 0
         while true {
-            guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-            let keyIdx = entryCount
-            let b = bytes[cursor]
-            if b == 0x22 || b == 0x27 {
-                try scanQuotedString()
-            } else {
-                try scanIdentifierKey()
-            }
-            let keyEntry = entries[keyIdx]
-            if keyEntry.flags == 0 {
-                let first = UInt8(truncatingIfNeeded: keyEntry.aux)
-                let last = UInt8(truncatingIfNeeded: keyEntry.aux >> 8)
-                bloom |= keyBloomBit(length: Int(keyEntry.b), first: first, last: last)
-            } else {
-                bloom = 0xFFFF
-            }
-            try skipWhitespaceAndComments()
-            guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-            guard bytes[cursor] == 0x3A else { throw DirectJSONError.unexpectedByte(offset: cursor) }
-            cursor &+= 1
-            try skipWhitespaceAndComments()
-            try scanValue(depth: nextDepth)
+            try scanObjectMember(depth: nextDepth, bloom: &bloom)
             members &+= 1
             try skipWhitespaceAndComments()
             guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
