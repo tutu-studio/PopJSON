@@ -6,6 +6,8 @@ public import Glibc
 public import Musl
 #elseif canImport(Android)
 public import Android
+#elseif canImport(ucrt)
+public import ucrt
 #endif
 #if canImport(FoundationEssentials)
 public import FoundationEssentials
