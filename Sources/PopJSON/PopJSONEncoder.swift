@@ -82,7 +82,9 @@ public struct PopJSONEncoder: Sendable {
         case useDefaultKeys
         /// Convert from `camelCase` Swift keys to `snake_case` JSON keys (matching `Foundation`).
         case convertToSnakeCase
-        /// Convert each key using a custom closure receiving the full coding path up to and including the key.
+        /// Convert each key using a custom closure. As in Foundation, a string
+        /// dictionary entry replaces the field or array index introducing the
+        /// dictionary in this callback. The encoder's own codingPath stays intact.
         case custom(@Sendable ([any CodingKey]) -> any CodingKey)
     }
 
@@ -349,18 +351,20 @@ public struct PopJSONEncoder: Sendable {
 }
 
 private protocol _PopJSONStringDictionaryEncodableMarker {
-    func _encodePopStringDictionary(state: UnsafeMutablePointer<PopJSONEncodingState>) throws
+    func _encodePopStringDictionary(state: UnsafeMutablePointer<PopJSONEncodingState>, replacingParent: Bool) throws
 }
 
 extension Dictionary: _PopJSONStringDictionaryEncodableMarker where Key == String, Value: Encodable {
-    fileprivate func _encodePopStringDictionary(state: UnsafeMutablePointer<PopJSONEncodingState>) throws {
+    fileprivate func _encodePopStringDictionary(state: UnsafeMutablePointer<PopJSONEncodingState>, replacingParent: Bool) throws {
         let (depth, _) = state.pointee.openObject()
         for (k, v) in self {
             let cp = state.pointee.checkpoint(depth: depth)
             _ = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: k)
-            state.pointee.setOriginalKeyPathStep(at: depth, key: PopCodingKey(stringValue: k))
+            state.pointee.setOriginalKeyPathStep(
+                at: depth, key: PopCodingKey(stringValue: k), replacingParent: replacingParent
+            )
             do {
-                try PopJSONEncodingState.encodeValue(v, state: state)
+                try PopJSONEncodingState.encodeValue(v, state: state, source: .currentPath)
             } catch {
                 state.pointee.rollback(to: cp, depth: depth)
                 throw error
@@ -401,6 +405,7 @@ private struct PopJSONEncodingState {
         // >= 0: byte offset of encoded `"..."` key in `raw.buffer`
         // -1: array index stored in `intValue`
         // -2: original CodingKey stored in `originalPathKeys[intValue]`
+        // -3: dictionary key replacing the preceding step only in custom key callbacks
         var keyByteOffset: Int
         var intValue: Int
         var hasIntValue: Bool
@@ -515,14 +520,14 @@ private struct PopJSONEncodingState {
         case .convertToSnakeCase:
             return PopJSONKeyTransform.convertToSnakeCase(key.stringValue)
         case .custom(let fn):
-            var path = materializeCodingPath(depth: depth)
+            var path = materializeCodingPath(depth: depth, forKeyStrategy: true)
             path.append(key)
             return fn(path).stringValue
         }
     }
 
     @inline(never)
-    mutating func setOriginalKeyPathStep(at depth: Int, key: any CodingKey) {
+    mutating func setOriginalKeyPathStep(at depth: Int, key: any CodingKey, replacingParent: Bool = false) {
         guard let keys = originalPathKeys else { return }
         if depth < keys.pointee.count {
             keys.pointee[depth] = key
@@ -532,7 +537,7 @@ private struct PopJSONEncodingState {
             }
             keys.pointee.append(key)
         }
-        setPathStep(at: depth, keyByteOffset: -2, intValue: depth, hasIntValue: false)
+        setPathStep(at: depth, keyByteOffset: replacingParent ? -3 : -2, intValue: depth, hasIntValue: false)
     }
 
     mutating func deallocate() {
@@ -642,7 +647,7 @@ private struct PopJSONEncodingState {
     }
 
     @inline(never)
-    func materializeCodingPath(depth: Int) -> [any CodingKey] {
+    func materializeCodingPath(depth: Int, forKeyStrategy: Bool = false) -> [any CodingKey] {
         guard depth > 0 else { return [] }
         var path: [any CodingKey] = []
         path.reserveCapacity(depth)
@@ -659,7 +664,8 @@ private struct PopJSONEncodingState {
             if step.keyByteOffset >= 0 {
                 let key = Self.decodeEncodedJSONKey(in: raw.buffer, at: step.keyByteOffset, limit: raw.count)
                 path.append(PopCodingKey(stringValue: key, intValue: step.hasIntValue ? step.intValue : nil))
-            } else if step.keyByteOffset == -2, let orig = originalPathKeys {
+            } else if step.keyByteOffset <= -2, let orig = originalPathKeys {
+                if forKeyStrategy && step.keyByteOffset == -3 { _ = path.popLast() }
                 path.append(orig.pointee[step.intValue])
             } else {
                 path.append(PopCodingKey(intValue: step.intValue))
@@ -1961,18 +1967,22 @@ private struct PopJSONEncodingState {
         _ value: T,
         state: UnsafeMutablePointer<PopJSONEncodingState>
     ) throws {
-        try encodeValue(value, state: state, isRoot: true)
+        try encodeValue(value, state: state, source: .root)
         state.pointee.closeToCount(0)
         if state.pointee.hasStructuralError {
             throw state.pointee.buildStructuralError()
         }
     }
 
+    enum ValueSource {
+        case root, container, currentPath
+    }
+
     @inline(__always)
     static func encodeValue<T: Encodable>(
         _ value: T,
         state: UnsafeMutablePointer<PopJSONEncodingState>,
-        isRoot: Bool = false
+        source: ValueSource
     ) throws {
         if T.self == String.self {
             state.pointee.raw.writeString(value as! String)
@@ -2002,14 +2012,14 @@ private struct PopJSONEncodingState {
             try state.pointee.writeFloatChecked(value as! Float)
             return
         }
-        try encodeComplexValue(value, state: state, isRoot: isRoot)
+        try encodeComplexValue(value, state: state, source: source)
     }
 
     @inline(__always)
     private static func encodeComplexValue<T: Encodable>(
         _ value: T,
         state: UnsafeMutablePointer<PopJSONEncodingState>,
-        isRoot: Bool = false
+        source: ValueSource
     ) throws {
         if T.self == [Double].self || T.self == [[Double]].self || T.self == [Int].self || T.self == [String].self {
             try encodeFastArray(value, state: state)
@@ -2029,10 +2039,13 @@ private struct PopJSONEncodingState {
         }
         if state.pointee.hasKeyStrategy,
            let dictValue = value as? any _PopJSONStringDictionaryEncodableMarker {
-            try dictValue._encodePopStringDictionary(state: state)
+            // Foundation encodes string dictionary entries on the enclosing
+            // encoder, before pushing the field name or array index. A dictionary
+            // entry or single-value container has no pending step to omit.
+            try dictValue._encodePopStringDictionary(state: state, replacingParent: source == .container)
             return
         }
-        try encodeGeneric(value, state: state, isRoot: isRoot)
+        try encodeGeneric(value, state: state, isRoot: source == .root)
     }
 
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
@@ -2413,7 +2426,7 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
         let keyInt = key.intValue
         state.pointee.setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
         do {
-            try PopJSONEncodingState.encodeValue(value, state: state)
+            try PopJSONEncodingState.encodeValue(value, state: state, source: .container)
         } catch {
             state.pointee.rollback(to: cp, depth: depth)
             throw error
@@ -2575,7 +2588,7 @@ private struct PopTransformedKeyedEncodingContainer<Key: CodingKey>: KeyedEncodi
         let prefix = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: encodedKey)
         state.pointee.setOriginalKeyPathStep(at: depth, key: key)
         do {
-            try PopJSONEncodingState.encodeValue(value, state: state)
+            try PopJSONEncodingState.encodeValue(value, state: state, source: .container)
         } catch {
             state.pointee.rollback(to: cp, depth: depth)
             throw error
@@ -2757,7 +2770,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
         state.pointee.setPathStep(at: depth, keyByteOffset: -1, intValue: elemIndex, hasIntValue: true)
         do {
-            try PopJSONEncodingState.encodeValue(value, state: state)
+            try PopJSONEncodingState.encodeValue(value, state: state, source: .container)
         } catch {
             state.pointee.rollback(to: cp, depth: depth)
             throw error
@@ -2879,7 +2892,7 @@ private struct PopSingleValueEncodingContainer: SingleValueEncodingContainer {
         let cp = state.pointee.checkpoint(depth: -1)
         state.pointee.awaitingValue = false
         do {
-            try PopJSONEncodingState.encodeValue(value, state: state)
+            try PopJSONEncodingState.encodeValue(value, state: state, source: .currentPath)
         } catch {
             state.pointee.rollback(to: cp, depth: -1)
             throw error
