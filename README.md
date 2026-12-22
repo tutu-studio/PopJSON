@@ -406,7 +406,7 @@ let maxTokens = doc["maxTokens"]?.intValue // 4096
 
 `PopJSONDecoder` and `PopJSONEncoder` are `Sendable`, pure-Swift, and follow a pay-only-if-used design (zero overhead on default `Codable` paths). Supported configuration options include:
 
-- **`keyDecodingStrategy` / `keyEncodingStrategy`**: `.useDefaultKeys`, `.convertFromSnakeCase` / `.convertToSnakeCase` (pure-Swift Unicode implementation matching `Foundation`, with `Dictionary<String, Value>` keys exempt), and `.custom(@Sendable ([any CodingKey]) -> any CodingKey)`.
+- **`keyDecodingStrategy` / `keyEncodingStrategy`**: `.useDefaultKeys`, `.convertFromSnakeCase` / `.convertToSnakeCase` (pure-Swift Unicode implementation matching `Foundation`, with `Dictionary<String, Value>` keys exempt), and `.custom(@Sendable ([any CodingKey]) -> any CodingKey)`. See [Custom key paths in dictionaries](#custom-key-paths-in-dictionaries).
 - **`outputFormatting`**: `.prettyPrinted` (4-space indent), `.indentationTwoSpaces` (2-space indent, implies pretty-printing), `.sortedKeys` (lexicographic by unescaped UTF-8 code units), `.escapeSlashes`, `.escapeUnicode` (`\uXXXX` / UTF-16 surrogate pairs for non-ASCII scalars), and `.newlineAtEnd`.
 - **`nonConformingFloatDecodingStrategy` / `nonConformingFloatEncodingStrategy`**: `.throw` and `.convertFromString` / `.convertToString`.
 - **`dateDecodingStrategy` / `dateEncodingStrategy` & `dataDecodingStrategy` / `dataEncodingStrategy`**: `.deferredToDate`, `.secondsSince1970`, `.millisecondsSince1970`, `.iso8601` (pure-Swift fast path), `.base64` (pure-Swift fast path), `.deferredToData`, and `.custom`.
@@ -422,6 +422,17 @@ Intentional differences and out-of-scope features compared to `Foundation.JSONDe
 - **128-bit integers (`Int128` / `UInt128`)**: Full exact round-trip support on `PopJSONEncoder`, `PopJSONDecoder`, and `PopJSONDocument` (`int128Value` / `uint128Value`, macOS 15+ / iOS 18+); the `Double`-backed `JSONValue` AST retains IEEE-754 53-bit integer precision.
 - **Duplicate object keys**: Per RFC 8259 §4, object member names should be unique; on duplicate keys (`{"a":1,"a":2}`), `PopJSONDecoder` and `PopJSONDocument` keyed lookups / `jsonValue()` deterministically resolve the first occurrence (matching `Foundation.JSONDecoder`), `PopJSONDocument.ObjectView` iteration preserves all raw members in document order, and `JSONValue.decode` retains the last occurrence (matching `Foundation.JSONSerialization`).
 - **Object key matching**: Keys are matched by exact UTF-8 bytes (matching RFC 8259 §8.3, `swift-yyjson`, and `serde_json`), rather than Swift `String` Unicode canonical equivalence (NFC vs NFD).
+
+### Custom key paths in dictionaries
+
+For a property `catalog: [String: Item]` and JSON `{"catalog":{"sku":{"userId":123}}}`, the two `.custom` key strategies see different paths for `userId`, just as they do in Foundation.
+
+- **Encoding** sees `["sku", "userId"]`. The dictionary entry replaces the field name or array index immediately introducing the dictionary. Earlier ancestors stay in the path.
+- **Decoding** sees `["catalog", "sku", "userId"]`. The parent field retains the model’s concrete `CodingKeys` type, so the callback can match it by type.
+
+PopJSON shortens the path only for the key encoding callback. Custom date encoders and encoding errors keep the full path, including `catalog`, even where Foundation omits it.
+
+If you’re upgrading from PopJSON 1.6.0 and your encoding rule checks for `catalog` in the path, verify the field names it emits. The dictionary key `sku` itself bypasses both transforms.
 
 ---
 
