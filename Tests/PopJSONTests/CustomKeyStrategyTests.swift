@@ -92,4 +92,57 @@ import PopJSON
         }
         init?(intValue: Int) { nil }
     }
+
+    @Test func dictionaryKeyStrategyDoesNotShortenOtherEncoderPaths() throws {
+        struct Box<T: Encodable>: Encodable { let catalog: [String: T] }
+        var encoder = PopJSONEncoder()
+        encoder.keyEncodingStrategy = .custom { $0.last! }
+        encoder.dateEncodingStrategy = .custom { _, encoder in
+            var single = encoder.singleValueContainer()
+            try single.encode(encoder.codingPath.map(\.stringValue).joined(separator: "."))
+        }
+        let data = try encoder.encode(Box(catalog: ["sku": Date(timeIntervalSince1970: 0)]))
+        #expect(try JSONValue.decode(from: data)["catalog"]?["sku"] == .string("catalog.sku"))
+        do {
+            _ = try encoder.encode(Box(catalog: ["sku": Double.nan]))
+            Issue.record("Expected a non-finite value error")
+        } catch EncodingError.invalidValue(_, let context) {
+            #expect(context.codingPath.map(\.stringValue) == ["catalog", "sku"])
+        }
+    }
+
+    @Test func encodingStringDictionaryValuesMatchesFoundation() throws {
+        // Make every ancestor visible in the emitted key, including array indices.
+        let transform: @Sendable ([any CodingKey]) -> any CodingKey = { path in
+            guard path.last?.stringValue == "userId" else { return path.last! }
+            return Name(stringValue: path.map(\.stringValue).joined(separator: "."))
+        }
+        let foundation = JSONEncoder()
+        foundation.keyEncodingStrategy = .custom(transform)
+        var encoder = PopJSONEncoder()
+        encoder.keyEncodingStrategy = .custom(transform)
+        func compare<T: Encodable>(_ value: T) throws {
+            let expected = try JSONValue.decode(from: foundation.encode(value))
+            let actual = try JSONValue.decode(from: encoder.encode(value))
+            #expect(actual == expected)
+        }
+
+        struct Box<T: Encodable>: Encodable { let group: T }
+        struct Wrapped<T: Encodable>: Encodable {
+            let value: T
+            func encode(to encoder: Encoder) throws {
+                var single = encoder.singleValueContainer()
+                try single.encode(value)
+            }
+        }
+        let item = Item(userId: 1)
+        let products = ["sku": item]
+        try compare(Catalog(featured: item, products: products, rows: [item]))
+        try compare(Box(group: [products]))
+        try compare([Box(group: products)])
+        try compare(Box(group: ["region": products]))
+        try compare(Box(group: [42: item]))
+        try compare(Box(group: Wrapped(value: products)))
+        try compare(products)
+    }
 }
