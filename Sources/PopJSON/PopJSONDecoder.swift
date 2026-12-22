@@ -356,7 +356,7 @@ public struct PopJSONDecoder: Sendable {
         let depthLimit = maxDepth
         return try withExtendedLifetime(rare) {
             let rarePtr: UnsafeRawPointer? = rare.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
-            var convertedMaps: [ConvertedKeyMap] = []
+            var convertedMaps = ConvertedKeyStorage()
             return try withUnsafeMutablePointer(to: &convertedMaps) { mapsPtr in
                 try Self.decodeCore(
                     type,
@@ -377,7 +377,7 @@ public struct PopJSONDecoder: Sendable {
         _ type: T.Type,
         from data: Data,
         rarePtr: UnsafeRawPointer?,
-        convertedMaps: UnsafeMutablePointer<[ConvertedKeyMap]>?,
+        convertedMaps: UnsafeMutablePointer<ConvertedKeyStorage>?,
         activeOptionFlags: DecoderOptionFlags,
         fastDateTag: FastDateStrategyTag,
         fastDataTag: FastDataStrategyTag,
@@ -450,7 +450,7 @@ public struct PopJSONDecoder: Sendable {
         inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
         inlinePathNodes: UnsafeMutablePointer<PathNode>,
         rareOptions: UnsafeRawPointer?,
-        convertedMaps: UnsafeMutablePointer<[ConvertedKeyMap]>?,
+        convertedMaps: UnsafeMutablePointer<ConvertedKeyStorage>?,
         activeOptionFlags: DecoderOptionFlags,
         fastDateTag: FastDateStrategyTag,
         fastDataTag: FastDataStrategyTag,
@@ -534,7 +534,7 @@ public struct PopJSONDecoder: Sendable {
         let depthLimit = maxDepth
         return try withExtendedLifetime(rare) {
             let rarePtr: UnsafeRawPointer? = rare.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
-            var convertedMaps: [ConvertedKeyMap] = []
+            var convertedMaps = ConvertedKeyStorage()
             return try withUnsafeMutablePointer(to: &convertedMaps) { mapsPtr in
                 try Self.decodePrebuiltCore(
                     type,
@@ -562,7 +562,7 @@ public struct PopJSONDecoder: Sendable {
         entryCount: Int,
         rootIndex: Int,
         rarePtr: UnsafeRawPointer?,
-        convertedMaps: UnsafeMutablePointer<[ConvertedKeyMap]>?,
+        convertedMaps: UnsafeMutablePointer<ConvertedKeyStorage>?,
         activeOptionFlags: DecoderOptionFlags,
         fastDateTag: FastDateStrategyTag,
         fastDataTag: FastDataStrategyTag,
@@ -608,6 +608,12 @@ private struct ConvertedKeyEntry {
     let valIdx: Int32
 }
 
+private struct ConvertedKeyStorage {
+    var maps: [ConvertedKeyMap] = []
+    // Only custom strategies need concrete model keys. Reuse slots as path nodes unwind.
+    var pathKeys: [Int: any CodingKey] = [:]
+}
+
 private struct ConvertedKeyMap {
     var entries: [ConvertedKeyEntry]
     var indexByKey: [String: Int]
@@ -642,7 +648,8 @@ internal struct PopCodingKey: CodingKey {
 /// - `keyTapeIndex == -1`: array index stored in `intValue`.
 /// - `keyTapeIndex == -2`: literal `"super"` key.
 /// - `keyTapeIndex == -3`: sentinel meaning no additional leaf step.
-/// - `keyTapeIndex <= -4`: converted key in `convertedMaps[Int(-(keyTapeIndex + 4))].entries[Int(aux & 0x7FFF_FFFF)]`.
+/// - `keyTapeIndex == -4`: original model key in `pathKeys[intValue]`.
+/// - `keyTapeIndex <= -5`: converted key in `maps[Int(-(keyTapeIndex + 5))].entries[Int(aux & 0x7FFF_FFFF)]`.
 private struct RawPathStep {
     var keyTapeIndex: Int32
     var aux: UInt32
@@ -661,7 +668,7 @@ private struct RawPathStep {
 
     @inline(__always)
     static func convertedKey(mapIndex: Int32, entryIndex: Int, intValue: Int?) -> RawPathStep {
-        let encodedMap = -(mapIndex &+ 4)
+        let encodedMap = -(mapIndex &+ 5)
         let baseAux = UInt32(truncatingIfNeeded: entryIndex) & 0x7FFF_FFFF
         if let iv = intValue {
             return RawPathStep(keyTapeIndex: encodedMap, aux: baseAux | 0x8000_0000, intValue: iv)
@@ -708,7 +715,7 @@ private struct JSONTape {
     let inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>
     let inlinePathNodes: UnsafeMutablePointer<PathNode>
     let rareOptions: UnsafeRawPointer?
-    let convertedMaps: UnsafeMutablePointer<[ConvertedKeyMap]>?
+    let convertedMaps: UnsafeMutablePointer<ConvertedKeyStorage>?
     let optionFlags: DecoderOptionFlags
     let fastDateTag: FastDateStrategyTag
     let fastDataTag: FastDataStrategyTag
@@ -733,7 +740,7 @@ private struct JSONTape {
         inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
         inlinePathNodes: UnsafeMutablePointer<PathNode>,
         rareOptions: UnsafeRawPointer?,
-        convertedMaps: UnsafeMutablePointer<[ConvertedKeyMap]>?,
+        convertedMaps: UnsafeMutablePointer<ConvertedKeyStorage>?,
         optionFlags: DecoderOptionFlags,
         fastDateTag: FastDateStrategyTag,
         fastDataTag: FastDataStrategyTag,
@@ -903,9 +910,12 @@ private struct JSONTape {
         if step.keyTapeIndex == -2 {
             return PopCodingKey.super
         }
-        let mapIdx = Int(-(step.keyTapeIndex &+ 4))
+        if step.keyTapeIndex == -4 {
+            return convertedMaps!.pointee.pathKeys[step.intValue]!
+        }
+        let mapIdx = Int(-(step.keyTapeIndex &+ 5))
         let entryIdx = Int(step.aux & 0x7FFF_FFFF)
-        let entry = convertedMaps!.pointee[mapIdx].entries[entryIdx]
+        let entry = convertedMaps!.pointee.maps[mapIdx].entries[entryIdx]
         let iv: Int? = (step.aux & 0x8000_0000) != 0 ? step.intValue : entry.keyInt
         return PopCodingKey(stringValue: entry.keyString, intValue: iv)
     }
@@ -964,8 +974,8 @@ private struct JSONTape {
             }
         }
 
-        let mapId = Int32(convertedMaps!.pointee.count)
-        convertedMaps!.pointee.append(ConvertedKeyMap(entries: entriesList, indexByKey: indexByKey))
+        let mapId = Int32(convertedMaps!.pointee.maps.count)
+        convertedMaps!.pointee.maps.append(ConvertedKeyMap(entries: entriesList, indexByKey: indexByKey))
         return mapId
     }
 
@@ -1511,7 +1521,7 @@ private struct JSONTape {
         inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
         inlinePathNodes: UnsafeMutablePointer<PathNode>,
         rareOptions: UnsafeRawPointer?,
-        convertedMaps: UnsafeMutablePointer<[ConvertedKeyMap]>?,
+        convertedMaps: UnsafeMutablePointer<ConvertedKeyStorage>?,
         optionFlags: DecoderOptionFlags,
         fastDateTag: FastDateStrategyTag,
         fastDataTag: FastDataStrategyTag,
@@ -2360,7 +2370,7 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
     var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(pathNode: pathNode) }
 
     var allKeys: [Key] {
-        let entries = tape.pointee.convertedMaps!.pointee[Int(convertedMapIndex)].entries
+        let entries = tape.pointee.convertedMaps!.pointee.maps[Int(convertedMapIndex)].entries
         var keys: [Key] = []
         keys.reserveCapacity(entries.count)
         for entry in entries {
@@ -2372,7 +2382,7 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
     }
 
     private func findEntry(forKey key: String) -> (valIdx: Int, entryIdx: Int)? {
-        let map = tape.pointee.convertedMaps!.pointee[Int(convertedMapIndex)]
+        let map = tape.pointee.convertedMaps!.pointee.maps[Int(convertedMapIndex)]
         guard let entryIdx = map.indexByKey[key] else { return nil }
         return (Int(map.entries[entryIdx].valIdx), entryIdx)
     }
@@ -2393,6 +2403,19 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
             return nil
         }
         return (found.valIdx, .convertedKey(mapIndex: convertedMapIndex, entryIndex: found.entryIdx, intValue: key.intValue))
+    }
+
+    private func pushChild(forKey key: Key, step: RawPathStep) -> Int32 {
+        // The transform's return value names the entry. The model supplies the
+        // actual key used to descend, which may carry a different type and state.
+        if case .custom = tape.pointee.rare?.keyStrategy {
+            let index = tape.pointee.pathNodeCount
+            tape.pointee.convertedMaps!.pointee.pathKeys[index] = key
+            return tape.pointee.pushPathNode(
+                parent: pathNode, step: RawPathStep(keyTapeIndex: -4, aux: 0, intValue: index)
+            )
+        }
+        return tape.pointee.pushPathNode(parent: pathNode, step: step)
     }
 
     func contains(_ key: Key) -> Bool {
@@ -2426,7 +2449,7 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
     func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
         let (idx, step) = try requireEntry(forKey: key)
         let savedNodes = tape.pointee.pathNodeCount
-        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: step)
+        let childNode = pushChild(forKey: key, step: step)
         defer { tape.pointee.pathNodeCount = savedNodes }
         let decoder = PopTapeDecoder(tape: tape, index: idx, depth: depth &+ 1, pathNode: childNode)
         return try decoder.unbox(type, at: idx)
@@ -2454,7 +2477,7 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
     func decodeIfPresent<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
         guard let (idx, step) = presentEntry(forKey: key) else { return nil }
         let savedNodes = tape.pointee.pathNodeCount
-        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: step)
+        let childNode = pushChild(forKey: key, step: step)
         defer { tape.pointee.pathNodeCount = savedNodes }
         let decoder = PopTapeDecoder(tape: tape, index: idx, depth: depth &+ 1, pathNode: childNode)
         return try decoder.unbox(type, at: idx)
@@ -2465,14 +2488,14 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
         forKey key: Key
     ) throws -> KeyedDecodingContainer<NestedKey> {
         let (idx, step) = try requireEntry(forKey: key)
-        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: step)
+        let childNode = pushChild(forKey: key, step: step)
         let decoder = PopTapeDecoder(tape: tape, index: idx, depth: depth &+ 1, pathNode: childNode)
         return try decoder.container(keyedBy: type)
     }
 
     func nestedUnkeyedContainer(forKey key: Key) throws -> any UnkeyedDecodingContainer {
         let (idx, step) = try requireEntry(forKey: key)
-        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: step)
+        let childNode = pushChild(forKey: key, step: step)
         let decoder = PopTapeDecoder(tape: tape, index: idx, depth: depth &+ 1, pathNode: childNode)
         return try decoder.unkeyedContainer()
     }
@@ -2481,10 +2504,7 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
         guard let found = findEntry(forKey: "super") else {
             return tape.pointee.makeNullDecoder(pathNode: pathNode, appending: PopCodingKey.super)
         }
-        let childNode = tape.pointee.pushPathNode(
-            parent: pathNode,
-            step: .convertedKey(mapIndex: convertedMapIndex, entryIndex: found.entryIdx, intValue: nil)
-        )
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .superKey)
         return PopTapeDecoder(tape: tape, index: found.valIdx, depth: depth &+ 1, pathNode: childNode)
     }
 
@@ -2492,8 +2512,8 @@ private struct PopTapeConvertedKeyedDecodingContainer<Key: CodingKey>: KeyedDeco
         guard let found = findEntry(forKey: key.stringValue) else {
             return tape.pointee.makeNullDecoder(pathNode: pathNode, appending: key)
         }
-        let childNode = tape.pointee.pushPathNode(
-            parent: pathNode,
+        let childNode = pushChild(
+            forKey: key,
             step: .convertedKey(mapIndex: convertedMapIndex, entryIndex: found.entryIdx, intValue: key.intValue)
         )
         return PopTapeDecoder(tape: tape, index: found.valIdx, depth: depth &+ 1, pathNode: childNode)
